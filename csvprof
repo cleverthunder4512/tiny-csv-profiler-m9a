@@ -1,0 +1,208 @@
+#!/usr/bin/env bash
+#
+# csvprof - a tiny CSV profiler written in bash and POSIX awk.
+#
+# Reads a CSV file (or standard input) and reports, for every column, the
+# inferred type, null counts, distinct values, min/max, numeric mean and a
+# sample value. Output is either an aligned text table or JSON.
+#
+set -u
+
+PROG="csvprof"
+VERSION="1.0.0"
+
+SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" >/dev/null 2>&1 && pwd)"
+AWK_ENGINE="$SCRIPT_DIR/lib/csvprof.awk"
+
+usage() {
+    cat <<'EOF'
+Usage: csvprof [OPTIONS] [FILE]
+
+Profile the columns of a CSV file. Reads from standard input when FILE is
+omitted or is "-".
+
+Options:
+  -d, --delimiter CHAR   field delimiter (default: ","; use '\t' for tab)
+  -n, --no-header        treat the first record as data; name columns
+                         column_1, column_2, ...
+      --json             print a machine-readable JSON profile
+      --strict           exit with status 3 if any warnings were reported
+  -h, --help             show this help and exit
+  -V, --version          show version information and exit
+
+Output:
+  For every column csvprof reports the inferred type (integer, number,
+  boolean, date, string, or empty), the non-null count, the null count
+  (empty fields), the number of distinct non-empty values, min, max, mean
+  (numeric columns only) and the first non-empty value as an example.
+
+Exit status:
+  0  success
+  1  input error (missing/unreadable file, empty input, ...)
+  2  usage error
+  3  warnings were reported and --strict was given
+
+Examples:
+  csvprof sales.csv
+  csvprof --json --strict data/export.csv > profile.json
+  cat report.tsv | csvprof -d '\t' -
+  csvprof --no-header measurements.csv
+
+Notes:
+  * Quoted fields, doubled quotes ("") and embedded newlines follow RFC 4180.
+  * Blank lines are ignored. Missing fields are profiled as empty values and
+    extra fields are ignored; both produce a warning.
+  * Header names are trimmed; empty header names become column_N.
+  * A UTF-8 byte-order mark at the start of the input is ignored.
+EOF
+}
+
+error() {
+    printf '%s: %s\n' "$PROG" "$*" >&2
+}
+
+usage_error() {
+    error "$@"
+    printf "Try '%s --help' for more information.\n" "$PROG" >&2
+    exit 2
+}
+
+delimiter=","
+header=1
+json=0
+strict=0
+input=""
+input_set=0
+end_of_options=0
+
+while [ $# -gt 0 ]; do
+    arg="$1"
+    if [ "$end_of_options" -eq 0 ]; then
+        case "$arg" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -V|--version)
+                printf '%s %s\n' "$PROG" "$VERSION"
+                exit 0
+                ;;
+            -n|--no-header)
+                header=0
+                shift
+                continue
+                ;;
+            --json)
+                json=1
+                shift
+                continue
+                ;;
+            --strict)
+                strict=1
+                shift
+                continue
+                ;;
+            -d|--delimiter)
+                if [ $# -lt 2 ]; then
+                    usage_error "option '$arg' requires an argument"
+                fi
+                delimiter="$2"
+                shift 2
+                continue
+                ;;
+            --delimiter=*)
+                delimiter="${arg#--delimiter=}"
+                shift
+                continue
+                ;;
+            --)
+                end_of_options=1
+                shift
+                continue
+                ;;
+            -)
+                ;;
+            -?*)
+                usage_error "unknown option: $arg"
+                ;;
+        esac
+    fi
+
+    if [ "$input_set" -eq 1 ]; then
+        usage_error "unexpected extra operand: $arg"
+    fi
+    input="$arg"
+    input_set=1
+    shift
+done
+
+# Normalise and validate the delimiter. The awk engine works byte-wise under
+# LC_ALL=C, so the delimiter must be exactly one byte.
+case "$delimiter" in
+    '\t') delimiter=$'\t' ;;
+esac
+delimiter_bytes="$(printf '%s' "$delimiter" | LC_ALL=C wc -c)"
+if [ "$delimiter_bytes" -ne 1 ]; then
+    usage_error "delimiter must be a single-byte character (use '\\t' for a tab)"
+fi
+case "$delimiter" in
+    $'\n'|$'\r'|'"')
+        usage_error "delimiter cannot be a newline, carriage return, or double quote"
+        ;;
+esac
+
+use_stdin=0
+label=""
+if [ "$input_set" -eq 0 ]; then
+    if [ -t 0 ]; then
+        usage_error "no input file specified"
+    fi
+    use_stdin=1
+    label="(stdin)"
+elif [ "$input" = "-" ]; then
+    use_stdin=1
+    label="(stdin)"
+else
+    if [ ! -e "$input" ]; then
+        error "no such file: $input"
+        exit 1
+    fi
+    if [ -d "$input" ]; then
+        error "not a regular file: $input"
+        exit 1
+    fi
+    if [ ! -r "$input" ]; then
+        error "cannot read file: $input"
+        exit 1
+    fi
+    label="$input"
+fi
+
+if [ ! -f "$AWK_ENGINE" ]; then
+    error "profiling engine not found: $AWK_ENGINE"
+    exit 1
+fi
+if ! command -v awk >/dev/null 2>&1; then
+    error "awk is required but was not found in PATH"
+    exit 1
+fi
+
+bom=$'\xef\xbb\xbf'
+
+run_engine() {
+    LC_ALL=C \
+    CSVPROF_DELIM="$delimiter" \
+    CSVPROF_HEADER="$header" \
+    CSVPROF_JSON="$json" \
+    CSVPROF_STRICT="$strict" \
+    CSVPROF_FILE="$label" \
+    CSVPROF_BOM="$bom" \
+    awk -f "$AWK_ENGINE"
+}
+
+if [ "$use_stdin" -eq 1 ]; then
+    run_engine
+else
+    run_engine < "$input"
+fi
+exit $?

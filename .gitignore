@@ -1,0 +1,12 @@
+# OS / editor noise
+.DS_Store
+Thumbs.db
+*.swp
+*~
+
+# Local test and profiling artifacts
+.test-tmp.*/
+*.tmp
+*.out
+*.prof
+temp/
